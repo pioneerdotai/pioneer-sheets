@@ -1,6 +1,6 @@
 import { contentKey, type RecordState } from "./runtime-state";
 import { getFileService } from "../files/service";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { agentRuntimes as runtimeRows } from "../db/schema/agents";
 import { randomUUID } from "node:crypto";
 import * as Y from "yjs";
@@ -15,13 +15,24 @@ import {
   base64,
   unbase64,
   validateSnapshot,
+  type Snapshot,
 } from "../../shared/documents/model";
 import { getAgentLibrary } from "./library";
+import { applySnapshotChanges } from "./snapshot-changes";
 import { RuntimePool, type WorkerCall } from "./pool";
 
 const allPools = new Set<RuntimePool>();
 
 const managers = new WeakMap<OfficeService, AgentManager>();
+
+function snapshotFromState(state: string): Snapshot {
+  const model = fromUpdate(unbase64(state));
+  try {
+    return snapshot(model);
+  } finally {
+    model.destroy();
+  }
+}
 
 export function getAgentManager(service: OfficeService) {
   let manager = managers.get(service);
@@ -58,47 +69,52 @@ export class AgentManager {
       throw new ServiceError(409, "RUNTIME_CLOSED");
     return record;
   }
-  private async save(record: RecordState, who: IdentityReference) {
+  private async save(
+    record: RecordState,
+    who: IdentityReference,
+    data?: Snapshot,
+  ) {
     record.updatedAt = Date.now();
     const files = getFileService(this.service);
     await files.ready;
-    const model = fromUpdate(unbase64(record.state));
-    try {
-      await this.service.storage.transaction(async (tx) => {
-        await files.pinInTransaction(
-          tx,
-          snapshot(model),
-          who,
-          record.documentId,
-          "runtime",
-          record.id,
-        );
-        await tx
-          .insert(runtimeRows)
-          .values({
-            id: record.id,
-            documentId: record.documentId,
-            identityId: record.identityId,
-            data: JSON.stringify(record),
-          })
-          .onConflictDoUpdate({
-            target: runtimeRows.id,
-            set: { data: JSON.stringify(record) },
-          });
-      });
-    } finally {
-      model.destroy();
-    }
+    const snapshotData = data ?? snapshotFromState(record.state);
+    const encoded = JSON.stringify(record);
+    await this.service.storage.transaction(async (tx) => {
+      await files.pinInTransaction(
+        tx,
+        snapshotData,
+        who,
+        record.documentId,
+        "runtime",
+        record.id,
+      );
+      await tx
+        .insert(runtimeRows)
+        .values({
+          id: record.id,
+          documentId: record.documentId,
+          identityId: record.identityId,
+          data: encoded,
+        })
+        .onConflictDoUpdate({
+          target: runtimeRows.id,
+          set: { data: sql`excluded.data` },
+        });
+    });
   }
   async open(documentId: string, who: Identity, resumeId?: string) {
-    const current = await this.service.get(documentId, who);
     let record: RecordState;
+    let data: Snapshot;
     if (resumeId) {
+      await this.documentInfo(documentId, who);
       record = await this.read(resumeId, who, true);
       if (record.documentId !== documentId)
         throw new ServiceError(400, "Runtime target mismatch");
       record.closed = false;
-    } else
+      data = snapshotFromState(record.state);
+    } else {
+      const current = await this.service.get(documentId, who);
+      data = current.snapshot;
       record = {
         id: randomUUID(),
         documentId,
@@ -111,22 +127,17 @@ export class AgentManager {
         closed: false,
         updatedAt: Date.now(),
       };
-    await this.save(record, who);
-    const model = fromUpdate(unbase64(record.state));
-    try {
-      await this.pool.lease(record.id, async (rpc, entry) => {
-        const data = snapshot(model);
-        await rpc("load", { kind: this.service.kind, snapshot: data });
-        entry.loaded = contentKey(data);
-      });
-    } finally {
-      model.destroy();
     }
+    await this.save(record, who, data);
+    await this.pool.lease(record.id, async (rpc, entry) => {
+      await rpc("load", { kind: this.service.kind, snapshot: data });
+      entry.loaded = contentKey(data);
+    });
     this.service.presence(record.documentId, who, "runtime:" + record.id);
     return this.describe(record, who);
   }
   private async describe(record: RecordState, who: IdentityReference) {
-    const current = await this.service.get(record.documentId, who);
+    const current = await this.documentInfo(record.documentId, who);
     return {
       runtimeId: record.id,
       documentId: record.documentId,
@@ -151,6 +162,9 @@ export class AgentManager {
       pool: this.pool.stats(),
     };
   }
+  private documentInfo(id: string, who: IdentityReference) {
+    return this.service.locked(id, () => this.service.describe(id, who));
+  }
   async state(id: string, who: IdentityReference) {
     return this.describe(await this.read(id, who, true), who);
   }
@@ -168,7 +182,7 @@ export class AgentManager {
       throw new ServiceError(400, "Invalid execution mode");
     return this.service.locked("agent:" + id, async () => {
       const record = await this.read(id, who);
-      const current = await this.service.get(record.documentId, who);
+      const current = await this.documentInfo(record.documentId, who);
       if (input.mode === "write" && record.conflict)
         throw new ServiceError(
           409,
@@ -225,22 +239,27 @@ export class AgentManager {
               base64: r.data.toString("base64"),
             };
           }
-          const executed = await rpc("execute", { ...input, resources });
-          entry.loaded = contentKey(
-            input.mode === "read" ? before : executed.snapshot,
-          );
+          const executed = await rpc("execute", {
+            ...input,
+            resources,
+            fingerprint,
+          });
+          entry.loaded = executed.fingerprint;
           return executed;
         });
         if (input.mode === "write" && result.changed) {
-          validateSnapshot(result.snapshot, this.service.kind);
-          if (result.snapshot.id !== record.documentId)
+          const after = result.changes
+            ? applySnapshotChanges(before, result.changes)
+            : result.snapshot;
+          validateSnapshot(after, this.service.kind);
+          if (after.id !== record.documentId)
             throw new ServiceError(400, "Cannot change runtime target");
-          writeSnapshot(model, before, result.snapshot);
+          writeSnapshot(model, before, after);
           const next = base64(encode(model));
           if (next !== record.state) {
             record.state = next;
             record.generation++;
-            await this.save(record, who);
+            await this.save(record, who, snapshot(model));
           }
         }
         return {
@@ -298,7 +317,7 @@ export class AgentManager {
           409,
           "COMMIT_OUTCOME_UNCERTAIN: retry commit before pull",
         );
-      const current = await this.service.get(record.documentId, who);
+      const current = await this.service.sync(record.documentId, who);
       const model = fromUpdate(unbase64(record.state));
       try {
         Y.applyUpdate(model, unbase64(current.update));
@@ -345,71 +364,67 @@ export class AgentManager {
           status: "nothing-to-commit",
           state: await this.describe(record, who),
         };
-      const current = await this.service.get(record.documentId, who);
+      const current = await this.documentInfo(record.documentId, who);
       if (current.role === "viewer")
         throw new ServiceError(403, "RUNTIME_READ_ONLY");
       const requestId = "runtime:" + id + ":" + record.generation;
       // The receipt is checked by service.update before revision comparison, so
       // a lost response after a commit is safely recoverable using this same ID.
-      const model = fromUpdate(unbase64(record.state)),
-        base = fromUpdate(unbase64(record.baseState));
+      const update = base64(
+        Y.diffUpdate(
+          unbase64(record.state),
+          Y.encodeStateVectorFromUpdate(unbase64(record.baseState)),
+        ),
+      );
+      record.submission = {
+        requestId,
+        generation: record.generation,
+        status: "submitting",
+      };
+      await this.save(record, who);
       try {
-        const update = base64(
-          Y.encodeStateAsUpdate(model, Y.encodeStateVector(base)),
-        );
-        record.submission = {
+        await this.service.update(record.documentId, who, {
+          update,
           requestId,
-          generation: record.generation,
-          status: "submitting",
-        };
+          expectedRevision: record.baseRevision,
+          message: "Agent Facade commit",
+        });
+      } catch (error) {
+        record.submission.status =
+          error instanceof ServiceError &&
+          error.status >= 400 &&
+          error.status < 500
+            ? "rejected"
+            : "unknown";
         await this.save(record, who);
-        try {
-          await this.service.update(record.documentId, who, {
-            update,
-            requestId,
-            expectedRevision: record.baseRevision,
-            message: "Agent Facade commit",
-          });
-        } catch (error) {
-          record.submission.status =
-            error instanceof ServiceError &&
-            error.status >= 400 &&
-            error.status < 500
-              ? "rejected"
-              : "unknown";
-          await this.save(record, who);
-          if (record.submission.status === "rejected") {
-            if (error instanceof ServiceError && error.status === 409)
-              return {
-                status: "pull-required",
-                state: await this.describe(record, who),
-              };
-            throw error;
-          }
-          return {
-            status: "unknown",
-            requestId,
-            error: error instanceof Error ? error.message : String(error),
-            state: await this.describe(record, who),
-          };
+        if (record.submission.status === "rejected") {
+          if (error instanceof ServiceError && error.status === 409)
+            return {
+              status: "pull-required",
+              state: await this.describe(record, who),
+            };
+          throw error;
         }
-        const confirmed = await this.service.get(record.documentId, who);
-        record.baseRevision = confirmed.revision;
-        record.baseState = confirmed.update;
-        record.state = confirmed.update;
-        record.committedGeneration = record.generation;
-        record.submission = {
+        return {
+          status: "unknown",
           requestId,
-          generation: record.generation,
-          status: "confirmed",
-          revision: confirmed.revision,
+          error: error instanceof Error ? error.message : String(error),
+          state: await this.describe(record, who),
         };
-        await this.save(record, who);
-        return { status: "confirmed", state: await this.describe(record, who) };
-      } finally {
-        model.destroy();
-        base.destroy();
       }
+      const confirmed = await this.service.sync(record.documentId, who);
+      record.baseRevision = confirmed.revision;
+      record.baseState = confirmed.update;
+      record.state = confirmed.update;
+      record.committedGeneration = record.generation;
+      record.submission = {
+        requestId,
+        generation: record.generation,
+        status: "confirmed",
+        revision: confirmed.revision,
+      };
+      await this.save(record, who);
+      return { status: "confirmed", state: await this.describe(record, who) };
     });
   }
   async export(id: string, who: IdentityReference) {
@@ -443,7 +458,7 @@ export class AgentManager {
           409,
           "COMMIT_OUTCOME_UNCERTAIN: retry commit before discard",
         );
-      const current = await this.service.get(record.documentId, who);
+      const current = await this.service.sync(record.documentId, who);
       record.submission = undefined;
       record.conflict = undefined;
       record.state = current.update;

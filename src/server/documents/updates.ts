@@ -205,7 +205,8 @@ export async function mutateDocument(
     if ("result" in checked) return checked;
     return service.journal.use(checked.row, async (entry) => ({
       revision: checked.row.revision,
-      before: structuredClone(entry.data),
+      // The journal replaces published snapshots. Only the candidate is mutable.
+      before: entry.data,
     }));
   });
   if ("result" in prepared) return prepared.result;

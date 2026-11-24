@@ -71,10 +71,16 @@ for name in (
     "public/agent-api.json",
     "drizzle/0000_initial.sql",
     "drizzle/meta/_journal.json",
+    "postgres-template/PG_VERSION",
+    "postgres-template/global/pg_control",
     "node_modules/quickjs-emscripten-core/package.json",
     "node_modules/@jitl/quickjs-wasmfile-release-sync/dist/emscripten-module.wasm",
 ):
     require(f"runtime/{name}" in actual, f"Missing runtime resource {name}")
+require(
+    "runtime/postgres-template/postmaster.pid" not in actual,
+    "Packaged PostgreSQL template must be shut down",
+)
 
 worker_modules = root / "runtime/node_modules"
 require(

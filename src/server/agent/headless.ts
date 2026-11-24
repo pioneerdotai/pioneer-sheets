@@ -111,7 +111,7 @@ export class HeadlessDocument {
     this.mode = "internal";
     if (this.unit) this.api.disposeUnit(this.unit.getId());
     data = retargetUnit(data, data.id, this.kind);
-    this.loaded = structuredClone(data);
+    this.loaded = data;
     this.unit =
       this.kind === "sheet"
         ? this.api.createWorkbook(structuredClone(data) as any)

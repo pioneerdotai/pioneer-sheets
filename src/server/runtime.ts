@@ -1,7 +1,7 @@
 import { getFileService } from "./files/service";
 import { getExchangeService } from "./exchange/service";
 import { OfficeService } from "./documents/service";
-import { Storage } from "./db/database";
+import { seedDatabase, Storage } from "./db/database";
 import { getAppData } from "#sheets-authority";
 import { join } from "node:path";
 import { appConfig } from "../app-config";
@@ -15,8 +15,10 @@ export function getService(): Promise<OfficeService> {
   const g = globalThis as any;
   return (g[globalKey] ??= (async () => {
     const appData = await getAppData();
+    const database = join(appData, "sheets.pgdata");
+    await seedDatabase(database);
     const service = new OfficeService(
-      new Storage(join(appData, "sheets.pgdata")),
+      new Storage(database),
       appConfig.kind,
       createBlank as any,
     );

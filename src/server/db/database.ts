@@ -5,6 +5,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { and, eq, desc, asc, gt, lte } from "drizzle-orm";
 import { mkdirSync } from "node:fs";
+import { cp, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
 const {
@@ -14,6 +15,35 @@ const {
   deltaBytes: _deltaBytes,
   ...documentInfo
 } = getTableColumns(units);
+
+async function directoryEntries(path: string) {
+  try {
+    return await readdir(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return [];
+  }
+}
+
+export async function seedDatabase(path: string) {
+  const template = resolve("postgres-template");
+  if (
+    (await directoryEntries(path)).length ||
+    !(await directoryEntries(template)).length
+  )
+    return;
+
+  // Publish the complete copy in one rename. An empty directory from a failed
+  // initdb can be replaced, while a directory containing data is preserved.
+  await mkdir(dirname(path), { recursive: true });
+  const staging = await mkdtemp(`${path}.seed-`);
+  try {
+    await cp(template, staging, { recursive: true });
+    await rename(staging, path);
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
+}
 
 export class Storage {
   client;
@@ -34,7 +64,16 @@ export class Storage {
     const full = resolve(path);
     this.path = full;
     mkdirSync(dirname(full), { recursive: true });
-    this.client = new PGlite(full);
+    this.client = new PGlite(full, {
+      // Leave room for the Node backend and agent worker in the App VM.
+      startParams: [
+        ...PGlite.defaultStartParams,
+        "-c",
+        "shared_buffers=8MB",
+        "-c",
+        "work_mem=2MB",
+      ],
+    });
     this.db = drizzle(this.client);
   }
   async init() {

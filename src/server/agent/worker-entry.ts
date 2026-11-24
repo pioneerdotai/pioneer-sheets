@@ -2,9 +2,13 @@ import { embeddedImageSize } from "./image";
 import { inspectSnapshot } from "./inspection";
 import { HeadlessDocument } from "./headless";
 import { executeFacade } from "./execution";
-import { equal } from "../../shared/documents/model";
+import { equal, type Snapshot } from "../../shared/documents/model";
+
+import { contentKey } from "./runtime-state";
+import { snapshotChanges } from "./snapshot-changes";
 
 let document: HeadlessDocument | undefined;
+let baseline: { data: Snapshot; fingerprint: string } | undefined;
 
 class ResourceBindings {
   constructor(
@@ -46,7 +50,11 @@ process.on("message", async (message: any) => {
       }
       document ??= new HeadlessDocument(input.kind);
       await document.load(input.snapshot);
-      result = { snapshot: document.save() };
+      baseline = {
+        data: input.snapshot,
+        fingerprint: contentKey(input.snapshot),
+      };
+      result = null;
     } else if (method === "export") {
       if (!document) throw new Error("RUNTIME_NOT_LOADED");
       result = { snapshot: document.save() };
@@ -106,6 +114,14 @@ process.on("message", async (message: any) => {
     } else if (method === "execute") {
       if (!document) throw new Error("RUNTIME_NOT_LOADED");
       const before = document.save();
+      const writing = input.mode === "write";
+      const patchBase = writing
+        ? baseline?.fingerprint === input.fingerprint
+          ? baseline?.data
+          : contentKey(before) === input.fingerprint
+            ? before
+            : undefined
+        : undefined;
       document.mode = input.mode;
       document.mutations = [];
       document.axes = [];
@@ -151,11 +167,21 @@ process.on("message", async (message: any) => {
         if (input.mode === "read" && !equal(before, after))
           throw new Error("READ_ONLY: content changed during read execution");
         if (document.axes.length) after.$axisEdits = document.axes;
+        const changed = !equal(before, after);
+        const fingerprint = writing ? contentKey(after) : input.fingerprint;
+        const changes =
+          changed && patchBase ? snapshotChanges(patchBase, after) : undefined;
+        if (writing) baseline = undefined;
         result = {
           value: value ?? null,
-          snapshot: after,
+          fingerprint,
+          ...(writing && changed
+            ? changes
+              ? { changes }
+              : { snapshot: after }
+            : {}),
           mutations: document.mutations,
-          changed: !equal(before, after),
+          changed,
         };
       } catch (error) {
         document.unit = undefined;
@@ -172,6 +198,7 @@ process.on("message", async (message: any) => {
     } else if (method === "close") {
       document?.close();
       document = undefined;
+      baseline = undefined;
       result = { closed: true };
     } else throw new Error("UNKNOWN_WORKER_METHOD");
     process.send?.({ id, result });

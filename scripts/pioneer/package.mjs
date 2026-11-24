@@ -10,6 +10,7 @@ import {
 import { resolve, join, dirname, relative } from "node:path";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { PGlite } from "@electric-sql/pglite";
 import { fileIndex, sha256 } from "./files.mjs";
 const root = process.cwd();
 const manifest = JSON.parse(await readFile("app.json", "utf8"));
@@ -74,6 +75,12 @@ for (const name of ["assets", "skills"])
   await cp(name, join(output, name), { recursive: true });
 await cp(".mcp.json", join(output, ".mcp.json"));
 await cp("app.json", join(output, "app.json"));
+
+// Build a clean cluster with the same PGlite release as the packaged server.
+// The guest can copy it without running a second WASM instance for initdb.
+const template = await PGlite.create(join(runtime, "postgres-template"));
+await template.close();
+
 await writeFile(
   join(runtime, "files.json"),
   JSON.stringify(await fileIndex(output), null, 2) + "\n",

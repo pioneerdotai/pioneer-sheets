@@ -21,18 +21,15 @@ export interface RecordState {
 }
 
 export function contentKey(value: any): string {
-  const stable = (v: any): any =>
-    Array.isArray(v)
-      ? v.map(stable)
-      : v && typeof v === "object"
-        ? Object.fromEntries(
-            Object.keys(v)
-              .filter((k) => k !== "$axisEdits")
-              .sort()
-              .map((k) => [k, stable(v[k])]),
-          )
-        : v;
-  return createHash("sha256")
-    .update(JSON.stringify(stable(value)))
-    .digest("hex");
+  const canonical = JSON.stringify(value, (_key, item) =>
+    item && typeof item === "object" && !Array.isArray(item)
+      ? Object.fromEntries(
+          Object.keys(item)
+            .filter((key) => key !== "$axisEdits")
+            .sort()
+            .map((key) => [key, item[key]]),
+        )
+      : item,
+  );
+  return createHash("sha256").update(canonical).digest("hex");
 }

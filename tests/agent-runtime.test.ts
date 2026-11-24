@@ -8,6 +8,28 @@ import { Storage } from "../src/server/db/database";
 import { OfficeService } from "../src/server/documents/service";
 import { OfficeAI } from "../src/server/documents/ai";
 import { AgentManager } from "../src/server/agent/manager";
+import {
+  applySnapshotChanges,
+  snapshotChanges,
+} from "../src/server/agent/snapshot-changes";
+
+test("worker snapshot changes preserve the baseline and bound large patches", () => {
+  const before = { book: { A1: { v: 1 }, B1: { v: 4 }, order: ["A", "B"] } };
+  const after = { book: { A1: { v: 2 }, C1: { v: 7 }, order: ["A", "C"] } };
+  const changes = snapshotChanges(before, after)!;
+  expect(
+    applySnapshotChanges(before, JSON.parse(JSON.stringify(changes))),
+  ).toEqual(after);
+  expect(before.book.A1.v).toBe(1);
+  expect(before.book.B1.v).toBe(4);
+  const largeBefore = Object.fromEntries(
+    Array.from({ length: 257 }, (_, i) => [i, 0]),
+  );
+  const largeAfter = Object.fromEntries(
+    Array.from({ length: 257 }, (_, i) => [i, 1]),
+  );
+  expect(snapshotChanges(largeBefore, largeAfter)).toBeUndefined();
+});
 
 const clean: Array<() => void | Promise<void>> = [];
 
