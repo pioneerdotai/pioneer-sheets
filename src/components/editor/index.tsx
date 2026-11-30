@@ -1,16 +1,26 @@
 import { retargetUnit } from "../../shared/documents/unit-data";
 import { fontBundleKey, loadDocumentFonts } from "./fonts";
-import { memo, useEffect, useRef } from "react";
+import { memo, useEffect, useRef, type RefObject } from "react";
+import { MessageCircle } from "lucide-react";
+import {
+  chatContextLabel,
+  floatingChatClient,
+  type floatingChatCopy as getFloatingChatCopy,
+  type SheetChatContext,
+} from "../../client/pioneer/floating-chat";
 import {
   ICommandService,
   CommandType,
   LifecycleService,
+  LocaleService,
+  LocaleType,
   LifecycleStages,
 } from "@univerjs/core";
 import { createEngine } from "./engine";
 import { createPresence } from "./presence";
 import { preserveView, cellChanges } from "./snapshot";
 import { SetRangeValuesMutation } from "@univerjs/sheets";
+import { IconManager, type IIconProps } from "@univerjs/ui";
 import { sameContent, documentStructure } from "../../shared/documents/content";
 import { appConfig } from "../../app-config";
 import {
@@ -24,12 +34,26 @@ import type { OfficeClient } from "../../client/documents";
 function Editor({
   client,
   onError,
+  activeSheetReader,
+  floatingChatCopy,
+  onWriteToAgent,
 }: {
   client: OfficeClient;
   onError: (message: string) => void;
+  activeSheetReader: RefObject<(() => SheetChatContext | undefined) | null>;
+  floatingChatCopy: ReturnType<typeof getFloatingChatCopy>;
+  onWriteToAgent: (context: SheetChatContext) => Promise<void>;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const overlay = useRef<HTMLDivElement>(null);
+  const chat = useRef({ copy: floatingChatCopy, write: onWriteToAgent });
+  chat.current = { copy: floatingChatCopy, write: onWriteToAgent };
+  const engine = useRef<ReturnType<typeof createEngine> | undefined>(undefined);
+  useEffect(() => {
+    engine.current?.univer.__getInjector().get(LocaleService).load({
+      [LocaleType.EN_US]: { pioneerSheets: { writeToAgent: floatingChatCopy.write } },
+    });
+  }, [floatingChatCopy.write]);
   useEffect(() => {
     let runtime: ReturnType<typeof createEngine> | undefined;
     let applied: Snapshot | undefined;
@@ -46,6 +70,27 @@ function Editor({
     container.className = "univer-container";
     host.current!.append(container);
     const getUnit = () => runtime?.univerAPI.getActiveWorkbook();
+    function readChatContext(includeSelection: boolean): SheetChatContext | undefined {
+      const sheet = getUnit()?.getActiveSheet();
+      if (!sheet) return;
+      const sheetName = sheet.getSheetName();
+      const data = { documentId: client.id, sheetId: sheet.getSheetId() };
+      if (!includeSelection) {
+        return { label: chatContextLabel(sheetName, data.sheetId), data };
+      }
+      const ranges = (sheet.getSelection()?.getActiveRangeList() ?? [])
+        .map((range) => range.getA1Notation());
+      const activeRange = sheet.getActiveRange();
+      if (ranges.length === 0 && activeRange) ranges.push(activeRange.getA1Notation());
+      const summary = ranges.length > 1 ? `${ranges[0]} +${ranges.length - 1}` : ranges[0];
+      const label = summary ? `${sheetName} · ${summary}` : sheetName;
+      return {
+        label: chatContextLabel(label, chat.current.copy.selection),
+        data: { ...data, ranges },
+      };
+    }
+    const readActiveSheet = () => readChatContext(false);
+    activeSheetReader.current = readActiveSheet;
     function readSelection() {
       try {
         const api: any = runtime!.univerAPI;
@@ -132,6 +177,39 @@ function Editor({
     async function start() {
       if (disposed) return;
       runtime = createEngine(container);
+      engine.current = runtime;
+      const univer = runtime;
+      void floatingChatClient().then(({ open }) => {
+        if (disposed || !open) return;
+        const injector = univer.univer.__getInjector();
+        injector.get(LocaleService).load({
+          [LocaleType.EN_US]: { pioneerSheets: { writeToAgent: chat.current.copy.write } },
+        });
+        const icon = "pioneer.sheets.message-circle";
+        const registration = injector.get(IconManager).register(
+          icon,
+          ({ className, style }: IIconProps) => (
+            <MessageCircle className={className} style={style} size={16} aria-hidden />
+          ),
+        );
+        cleanup.push(() => registration.dispose());
+        univer.univerAPI.createMenu({
+          id: "pioneer.sheets.write-to-agent",
+          icon,
+          title: "pioneerSheets.writeToAgent",
+          action: () => {
+            if (disposed) return;
+            try {
+              const context = readChatContext(true);
+              if (context) void chat.current.write(context);
+            } catch {
+              onError(chat.current.copy.failed);
+            }
+          },
+        }).appendTo(["contextMenu.mainArea", "contextMenu.others"]);
+      }).catch(() => {
+        if (!disposed) onError(chat.current.copy.failed);
+      });
       presence = createPresence(
         runtime,
         client,
@@ -326,6 +404,8 @@ function Editor({
     return () => {
       capture();
       disposed = true;
+      if (activeSheetReader.current === readActiveSheet) activeSheetReader.current = null;
+      if (engine.current === runtime) engine.current = undefined;
       client.onSnapshot = undefined;
       client.beforeRemote = undefined;
       client.onRole = undefined;
@@ -341,7 +421,7 @@ function Editor({
         container.remove();
       });
     };
-  }, [client]);
+  }, [client, activeSheetReader]);
   return (
     <div className="editor-host" ref={host} aria-label="Editor">
       <div ref={overlay} className="presence-overlay" />

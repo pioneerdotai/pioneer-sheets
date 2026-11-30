@@ -1,3 +1,9 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  floatingChatClient,
+  floatingChatCopy,
+  type SheetChatContext,
+} from "../../client/pioneer/floating-chat";
 import { formats } from "../../shared/exchange";
 import { appConfig } from "../../app-config";
 import Editor from "../editor/index";
@@ -13,6 +19,59 @@ import { WorkspacePanels } from "./workspace-panels";
 export default function Workspace() {
   const state = useWorkspace();
   const { viewer, error, themeReady } = state;
+  const readActiveSheet = useRef<(() => SheetChatContext | undefined) | null>(null);
+  const [canOpenFloatingChat, setCanOpenFloatingChat] = useState(false);
+  const [openingFloatingChat, setOpeningFloatingChat] = useState(false);
+  const openInProgress = useRef(false);
+  const [language, setLanguage] = useState("en");
+  const chatCopy = floatingChatCopy(language);
+
+  useEffect(() => {
+    let disposed = false;
+    let unsubscribe: (() => void) | undefined;
+    void floatingChatClient().then(({ open, language }) => {
+      if (disposed) return;
+      setCanOpenFloatingChat(Boolean(open));
+      unsubscribe = language?.subscribe(setLanguage);
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      unsubscribe?.();
+    };
+  }, []);
+
+  async function openFloatingChat(context?: SheetChatContext) {
+    if (openInProgress.current) return;
+    openInProgress.current = true;
+    setOpeningFloatingChat(true);
+    try {
+      const { open } = await floatingChatClient();
+      if (!open) throw new Error(chatCopy.failed);
+      await open(context ? { context } : undefined);
+    } catch {
+      state.setError(chatCopy.failed);
+    } finally {
+      openInProgress.current = false;
+      setOpeningFloatingChat(false);
+    }
+  }
+
+  async function openFromHeader() {
+    if (!state.client) {
+      await openFloatingChat();
+      return;
+    }
+    try {
+      const context = readActiveSheet.current?.();
+      if (context?.data.documentId !== state.client.id) {
+        throw new Error(chatCopy.failed);
+      }
+      await openFloatingChat(context);
+    } catch {
+      state.setError(chatCopy.failed);
+    }
+  }
+
   if (!viewer || !themeReady)
     return (
       <main
@@ -56,12 +115,25 @@ export default function Workspace() {
             event.target.value = "";
           }}
         />
-        <WorkspaceHeader {...model} />
+        <WorkspaceHeader
+          {...model}
+          floatingChat={canOpenFloatingChat ? {
+            open: openFromHeader,
+            label: chatCopy.open,
+            busy: openingFloatingChat || Boolean(client && !client.editorReady),
+          } : undefined}
+        />
         {!client ? (
           <Library {...model} />
         ) : (
           <main className="editor-area">
-            <Editor client={client} onError={setError} />
+            <Editor
+              client={client}
+              onError={setError}
+              activeSheetReader={readActiveSheet}
+              floatingChatCopy={chatCopy}
+              onWriteToAgent={openFloatingChat}
+            />
             {(client.role === "viewer" || !client.connected) && (
               <div className="readonly-cover sheets-chrome absolute inset-0 z-40 flex items-start justify-center p-3">
                 <Badge

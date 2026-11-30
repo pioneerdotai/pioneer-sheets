@@ -13,6 +13,7 @@ import {
   PanelBottom,
   PanelRight,
   Maximize2,
+  MessageCircle,
 } from "lucide-react";
 import { getAppClient } from "../../client/pioneer/client";
 import { formats, type ExchangeFormat } from "../../shared/exchange";
@@ -53,6 +54,7 @@ export function WorkspaceHeader({
   closeApp,
   showPanel,
   download,
+  floatingChat,
 }: Pick<
   WorkspaceModel,
   | "placement"
@@ -65,7 +67,7 @@ export function WorkspaceHeader({
   | "closeApp"
   | "showPanel"
   | "download"
->) {
+> & { floatingChat?: { open(): Promise<void>; label: string; busy: boolean } }) {
   const [moving, setMoving] = useState(false);
   const members = client?.members;
   useSyncExternalStore(subscribeProfiles, profilesVersion, () => 0);
@@ -208,6 +210,18 @@ export function WorkspaceHeader({
           </div>
         )}
         <div className="-ml-1.5">
+          {floatingChat && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label={floatingChat.label}
+              title={floatingChat.label}
+              disabled={floatingChat.busy}
+              onClick={() => void floatingChat.open()}
+            >
+              <MessageCircle aria-hidden />
+            </Button>
+          )}
           <DropdownMenu>
             <DropdownMenuTrigger
               render={<Button variant="ghost" size="icon-sm" />}
