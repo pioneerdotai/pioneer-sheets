@@ -107,3 +107,40 @@ jobs:
           fi
           gh release upload "$RELEASE_TAG" "$archive" "$archive.sha256" "$archive.json" --clobber
           gh release edit "$RELEASE_TAG" --draft=false --latest
+
+  registry:
+    name: Publish signed package to Pioneer Registry
+    needs: [preflight, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pioneer-sheets
+          path: release-assets
+      - name: Install PAS
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location \
+            https://github.com/pioneerdotai/pas/releases/download/v0.2.0/pas-linux-x64 \
+            --output "$RUNNER_TEMP/pas"
+          printf '%s  %s\n' b54aadbddf0b348dbd8946571572b1de9036f4be50b2385abcf7d8bed9aecdec "$RUNNER_TEMP/pas" | sha256sum --check
+          chmod 755 "$RUNNER_TEMP/pas"
+      - name: Verify and publish archive
+        env:
+          APP_VERSION: ${{ needs.preflight.outputs.version }}
+          PAS_SIGNING_KEY: ${{ secrets.PAS_SIGNING_KEY }}
+          PAS_DEVELOPER: pioneer
+          PIONEER_APPS_REGISTRY_URL: https://registry.getpioneer.dev/apps
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${PAS_SIGNING_KEY:-}" ]]; then
+            echo 'Add the app-specific PAS_SIGNING_KEY repository secret before publishing.' >&2
+            exit 1
+          fi
+          cd release-assets
+          archive="sheets-${APP_VERSION}.tar.gz"
+          sha256sum --check "$archive.sha256"
+          "$RUNNER_TEMP/pas" publish "$archive"
