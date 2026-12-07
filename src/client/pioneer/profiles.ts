@@ -55,7 +55,7 @@ async function loadAvatars(
       async ({ id, source, record }) => {
         try {
           const response = await fetch(source, {
-            credentials: "omit",
+            credentials: "same-origin",
             redirect: "error",
             referrerPolicy: "no-referrer",
             signal: AbortSignal.timeout(15000),
