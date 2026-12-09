@@ -146,7 +146,7 @@ export async function createHarness(options = {}) {
   }
   const sockets = new Set();
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
-  function upstream(req, res, target, who, extra = {}, native = false) {
+  function upstream(req, res, target, who, extra = {}) {
     const headers = {
       "pioneer-app-execution-credential": credential,
       "pioneer-app-user-id": who,
@@ -177,20 +177,13 @@ export async function createHarness(options = {}) {
           "content-range",
           "accept-ranges",
           "location",
-          ...(native ? ["content-disposition"] : []),
+          "content-disposition",
         ])
           if (r.headers[key]) res.setHeader(key, r.headers[key]);
-        if (!native) {
-          res.setHeader("access-control-allow-origin", "null");
-          res.setHeader(
-            "access-control-expose-headers",
-            "content-range, accept-ranges, etag, last-modified",
-          );
-          res.setHeader(
-            "content-security-policy",
-            `default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://${req.headers.host} ws://${req.headers.host}; frame-src 'none'; object-src 'none'; worker-src 'none'; base-uri 'self'; form-action 'self'`,
-          );
-        }
+        res.setHeader(
+          "content-security-policy",
+          `default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://${req.headers.host} ws://${req.headers.host}; frame-src 'none'; object-src 'none'; worker-src 'none'; base-uri 'self'; form-action 'self'`,
+        );
         r.pipe(res);
       },
     );
@@ -202,32 +195,6 @@ export async function createHarness(options = {}) {
   }
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
-    if (url.pathname === "/shell") {
-      const view = url.searchParams.get("view") === "bob" ? "bob" : "alice";
-      const document = url.searchParams.get("document");
-      res.setHeader("content-type", "text/html");
-      res.end(`<!doctype html><html><head><meta charset="utf-8"><style>html,body,iframe{margin:0;width:100%;height:100%;border:0}</style></head><body><iframe title="Sheets" sandbox="allow-scripts allow-forms" src="/gateway/apps/views/${view}/${document ? "?document=" + encodeURIComponent(document) : ""}"></iframe><script>
-      const frame=document.querySelector('iframe');window.viewRequests=[];
-      function sendTheme(mode){frame.contentWindow.postMessage({type:'pioneer.theme',theme:mode==='dark'?${JSON.stringify(theme("dark"))}:${JSON.stringify(theme())}},'*')};window.sendTheme=sendTheme;frame.onload=()=>sendTheme('${url.searchParams.get("theme") === "dark" ? "dark" : "light"}');
-      addEventListener('message',event=>{if(event.source!==frame.contentWindow)return;const m=event.data;window.viewRequests.push(m);
-      if(m.type==='pioneer.view.setPlacement')frame.contentWindow.postMessage({type:'pioneer.view.result',id:m.id,placement:m.placement},'*');
-      if(m.type==='pioneer.view.download'){
-        const a=document.createElement('a');a.href='/native-download/${view}?path='+encodeURIComponent(m.path);a.download=m.filename;a.click();
-        frame.contentWindow.postMessage({type:'pioneer.view.download.result',id:m.id},'*');
-      }});</script></body></html>`);
-      return;
-    }
-    const native = /^\/native-download\/(alice|bob)$/.exec(url.pathname);
-    if (native) {
-      const path = url.searchParams.get("path") || "";
-      if (!/^api\/files\/[\w-]+\/content(?:\?version=\d+)?$/.test(path)) {
-        res.writeHead(400);
-        res.end();
-        return;
-      }
-      upstream(req, res, "/" + path, principals[native[1]], {}, true);
-      return;
-    }
     const tool = /^\/mcp\/([\w-]{1,128})$/.exec(url.pathname);
     if (tool) {
       upstream(req, res, "/api/mcp", principals.alice, {
@@ -244,19 +211,8 @@ export async function createHarness(options = {}) {
       res.end();
       return;
     }
-    if (req.headers.origin && req.headers.origin !== "null") {
+    if (req.headers.origin && req.headers.origin !== "http://" + req.headers.host) {
       res.writeHead(403);
-      res.end();
-      return;
-    }
-    if (req.method === "OPTIONS") {
-      res.writeHead(204, {
-        "access-control-allow-origin": "null",
-        "access-control-allow-methods":
-          "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
-        "access-control-allow-headers":
-          "content-type, range, if-range, if-none-match, if-modified-since",
-      });
       res.end();
       return;
     }
@@ -277,7 +233,6 @@ export async function createHarness(options = {}) {
           identities.some(({ type, id }) => type === entry.type && id === entry.id),
         );
         res.writeHead(200, {
-          "access-control-allow-origin": "null",
           "content-type": "application/json",
         });
         res.end(JSON.stringify({
@@ -299,7 +254,7 @@ export async function createHarness(options = {}) {
     const view = /^\/gateway\/apps\/views\/(alice|bob)\/(.*)$/.exec(
       new URL(req.url, "http://fixture").pathname,
     );
-    if (!view || (req.headers.origin && req.headers.origin !== "null")) {
+    if (!view || (req.headers.origin && req.headers.origin !== "http://" + req.headers.host)) {
       socket.destroy();
       return;
     }
