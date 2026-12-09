@@ -1,3 +1,4 @@
+export function theme(mode?: "light" | "dark"): unknown;
 export function createHarness(options?: {
   cwd?: string;
   entry?: string;

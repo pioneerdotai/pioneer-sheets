@@ -22,12 +22,13 @@ async function open(
   await page.addInitScript(({ light, dark }) => {
     if (window.top !== window || window.location.protocol !== "http:") return;
     const origin = location.origin;
+    type ViewRequest = { type: string; id: string; placement?: string };
     const view = window as Window & {
       sendTheme?: (mode: string) => void;
-      viewRequests?: Array<{ type: string; id: string; placement?: string }>;
+      viewRequests?: ViewRequest[];
     };
     if (view.viewRequests) return;
-    const requests: NonNullable<typeof view.viewRequests> = [];
+    const requests: ViewRequest[] = [];
     view.viewRequests = requests;
     view.sendTheme = (mode) => {
       window.postMessage({ type: "pioneer.theme", theme: mode === "dark" ? dark : light }, origin);
@@ -42,15 +43,10 @@ async function open(
         }
       }
     });
-    window.addEventListener("DOMContentLoaded", () => {
-      const mode = new URLSearchParams(location.search).get("theme") ?? "light";
-      view.sendTheme?.(mode);
-    }, { once: true });
   }, { light: theme(), dark: theme("dark") });
-  const url = new URL(`/gateway/apps/views/${view}/`, h.origin);
+  const url = new URL(h.view(view));
   if (id) url.searchParams.set("document", id);
-  url.searchParams.set("theme", initialTheme);
-  await page.goto(url.href);
+  await navigateWithTheme(page, url, () => page.goto(url.href), initialTheme);
   const frame = page;
   if (id) {
     await expect(frame.getByRole("heading", { level: 1 })).toBeVisible();
@@ -60,6 +56,28 @@ async function open(
     await expect(frame.getByRole("textbox", { name: "Search documents" })).toBeVisible();
   }
   return frame;
+}
+
+async function navigateWithTheme(
+  page: Page,
+  url: URL,
+  navigate: () => Promise<unknown>,
+  mode = "light",
+) {
+  await Promise.all([
+    page.waitForResponse(new URL("api/context", url).href),
+    navigate(),
+  ]);
+  // The workspace has loaded the SDK by the time it requests the current user.
+  await page.evaluate((themeMode) => {
+    const view = window as Window & { sendTheme?: (mode: string) => void };
+    if (!view.sendTheme) throw new Error("The test view did not install its theme handler.");
+    view.sendTheme(themeMode);
+  }, mode);
+}
+
+async function reload(page: Page) {
+  await navigateWithTheme(page, new URL(page.url()), () => page.reload());
 }
 
 async function mcp(name = "test-agent") {
@@ -346,7 +364,7 @@ test("two Pioneer users and MCP agent edit, display presence, persist history", 
         ];
       })
       .toEqual([123, 456, 789]);
-    await a.reload();
+    await reload(a);
     await expect(a.locator(".subtitle")).toContainText(
       "Saved",
     );
@@ -401,7 +419,7 @@ test("Facade staging, API reference, screenshot, commit and service restart reta
       restored.snapshot.sheets[restored.snapshot.sheetOrder[0]].cellData[6][2]
         .v,
     ).toBe("Installed agent");
-    await page.reload();
+    await reload(page);
     await expect(
       page.locator(".subtitle"),
     ).toContainText("Saved");
@@ -797,7 +815,7 @@ test("image upload paints in two app views and survives reopening", async ({
       .toContain("pioneer-file:");
     await expect.poll(() => painted(a)).toBeGreaterThan(50);
     await expect.poll(() => painted(b)).toBeGreaterThan(50);
-    await a.reload();
+    await reload(a);
     await expect(a.locator(".subtitle")).toContainText(
       "Saved",
     );
