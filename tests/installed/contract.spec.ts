@@ -1,7 +1,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { createHarness } from "./harness.mjs";
+import { createHarness, theme } from "./harness.mjs";
 
 let h: Awaited<ReturnType<typeof createHarness>>;
 
@@ -19,15 +19,35 @@ async function open(
   view = "alice",
   initialTheme = "light",
 ) {
-  await page.goto(
-    h.origin +
-      "/shell?view=" +
-      view +
-      (id ? "&document=" + id : "") +
-      "&theme=" +
-      initialTheme,
-  );
-  const frame = page.frameLocator("iframe");
+  await page.addInitScript(({ light, dark }) => {
+    if (window.top !== window || window.location.protocol !== "http:") return;
+    const origin = location.origin;
+    type ViewRequest = { type: string; id: string; placement?: string };
+    const view = window as Window & {
+      sendTheme?: (mode: string) => void;
+      viewRequests?: ViewRequest[];
+    };
+    if (view.viewRequests) return;
+    const requests: ViewRequest[] = [];
+    view.viewRequests = requests;
+    view.sendTheme = (mode) => {
+      window.postMessage({ type: "pioneer.theme", theme: mode === "dark" ? dark : light }, origin);
+    };
+    window.addEventListener("message", (event) => {
+      if (event.source !== window || event.origin !== origin) return;
+      const message = event.data;
+      if (message?.type === "pioneer.view.setPlacement" || message?.type === "pioneer.view.close") {
+        requests.push(message);
+        if (message.type === "pioneer.view.setPlacement") {
+          window.postMessage({ type: "pioneer.view.result", id: message.id, placement: message.placement }, origin);
+        }
+      }
+    });
+  }, { light: theme(), dark: theme("dark") });
+  const url = new URL(h.view(view));
+  if (id) url.searchParams.set("document", id);
+  await navigateWithTheme(page, url, () => page.goto(url.href), initialTheme);
+  const frame = page;
   if (id) {
     await expect(frame.getByRole("heading", { level: 1 })).toBeVisible();
     await expect(frame.locator("canvas").first()).toBeVisible();
@@ -36,6 +56,28 @@ async function open(
     await expect(frame.getByRole("textbox", { name: "Search documents" })).toBeVisible();
   }
   return frame;
+}
+
+async function navigateWithTheme(
+  page: Page,
+  url: URL,
+  navigate: () => Promise<unknown>,
+  mode = "light",
+) {
+  await Promise.all([
+    page.waitForResponse(new URL("api/context", url).href),
+    navigate(),
+  ]);
+  // The workspace has loaded the SDK by the time it requests the current user.
+  await page.evaluate((themeMode) => {
+    const view = window as Window & { sendTheme?: (mode: string) => void };
+    if (!view.sendTheme) throw new Error("The test view did not install its theme handler.");
+    view.sendTheme(themeMode);
+  }, mode);
+}
+
+async function reload(page: Page) {
+  await navigateWithTheme(page, new URL(page.url()), () => page.reload());
 }
 
 async function mcp(name = "test-agent") {
@@ -59,7 +101,7 @@ async function tool(c: Client, name: string, args: any = {}) {
 }
 
 async function select(page: Page, range: string) {
-  const f = page.frameLocator("iframe");
+  const f = page;
   const input = f
     .locator("input:not([aria-label]):not([type=file])")
     .filter({ visible: true })
@@ -76,7 +118,7 @@ async function enter(page: Page, range: string, value: string) {
 }
 
 async function download(page: Page, format: string) {
-  const frame = page.frameLocator("iframe");
+  const frame = page;
   await frame.getByRole("button", { name: "Download", exact: true }).click();
   const [result] = await Promise.all([
     page.waitForEvent("download", { timeout: 30_000 }),
@@ -146,7 +188,7 @@ test("execution credential, Pioneer principal and actor are required; custom log
   }
 });
 
-test("opaque WebView uses only its grant root; theme and retained placement survive editing", async ({
+test("direct App View retains theme and placement while editing", async ({
   page,
 }) => {
   const d = await h.api("documents", {
@@ -158,16 +200,6 @@ test("opaque WebView uses only its grant root; theme and retained placement surv
     console.log(e.stack);
   });
   const f = await open(page, d.id, "alice", "dark");
-  expect(
-    await page.frames()[1].evaluate(() => {
-      try {
-        localStorage.getItem("x");
-        return false;
-      } catch {
-        return true;
-      }
-    }),
-  ).toBe(true);
   await expect(f.locator("body")).toHaveCSS(
     "background-color",
     "rgb(24, 28, 32)",
@@ -332,8 +364,8 @@ test("two Pioneer users and MCP agent edit, display presence, persist history", 
         ];
       })
       .toEqual([123, 456, 789]);
-    await a.reload();
-    await expect(a.frameLocator("iframe").locator(".subtitle")).toContainText(
+    await reload(a);
+    await expect(a.locator(".subtitle")).toContainText(
       "Saved",
     );
     const history = await h.api("documents/" + d.id + "/history");
@@ -387,9 +419,9 @@ test("Facade staging, API reference, screenshot, commit and service restart reta
       restored.snapshot.sheets[restored.snapshot.sheetOrder[0]].cellData[6][2]
         .v,
     ).toBe("Installed agent");
-    await page.reload();
+    await reload(page);
     await expect(
-      page.frameLocator("iframe").locator(".subtitle"),
+      page.locator(".subtitle"),
     ).toContainText("Saved");
   } finally {
     await c.close();
@@ -442,7 +474,17 @@ test("uploads larger than the proxy request limit work without Authorization or 
   await expect(f.getByRole("dialog")).toHaveCount(0);
 });
 
-test("native download bridge exports XLSX with the latest edit", async ({
+test("the CSV download contains the latest edit", async ({ page }) => {
+  const document = await h.api("documents", { title: "CSV export" });
+  await open(page, document.id);
+  await enter(page, "A1", "Exported cell");
+  const file = await download(page, "csv");
+  expect(file.suggestedFilename()).toMatch(/\.csv$/);
+  const { readFile } = await import("node:fs/promises");
+  expect(await readFile(await file.path(), "utf8")).toContain("Exported cell");
+});
+
+test("app file route exports XLSX with the latest edit", async ({
   page,
 }) => {
   const d = await h.api("documents", {
@@ -465,7 +507,7 @@ test("native download bridge exports XLSX with the latest edit", async ({
   expect(book.worksheets[0].getCell("B2").value).toBe(987);
 });
 
-test("library rename, duplicate, trash and restore use HTML dialogs allowed by the App sandbox", async ({
+test("library rename, duplicate, trash and restore use HTML dialogs", async ({
   page,
 }) => {
   const f = await open(page);
@@ -738,7 +780,7 @@ test("large collaboration state crosses the 1 MiB Gateway boundary in both direc
   }
 });
 
-test("native image upload paints in two opaque views and survives reopening", async ({
+test("image upload paints in two app views and survives reopening", async ({
   browser,
 }) => {
   const d = await h.api("documents", {
@@ -773,8 +815,8 @@ test("native image upload paints in two opaque views and survives reopening", as
       .toContain("pioneer-file:");
     await expect.poll(() => painted(a)).toBeGreaterThan(50);
     await expect.poll(() => painted(b)).toBeGreaterThan(50);
-    await a.reload();
-    await expect(a.frameLocator("iframe").locator(".subtitle")).toContainText(
+    await reload(a);
+    await expect(a.locator(".subtitle")).toContainText(
       "Saved",
     );
     await expect.poll(() => painted(a)).toBeGreaterThan(50);

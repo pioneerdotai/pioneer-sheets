@@ -1,4 +1,3 @@
-import { requestDownload } from "./pioneer/download";
 import { getAppClient } from "./pioneer/client";
 import { newId } from "../shared/id";
 import { api } from "./documents";
@@ -60,13 +59,14 @@ export async function uploadFile(
 }
 
 export async function downloadFile(fileId: string, version?: number) {
-  const file = await api(
-    "files/" + fileId + (version ? "?version=" + version : ""),
-  );
-  await requestDownload(
-    "api/files/" + fileId + "/content" + (version ? "?version=" + version : ""),
-    file.name,
-  );
+  const query = version ? "?version=" + version : "";
+  const path = "files/" + fileId;
+  await api(path + query);
+  const url = new URL((await getAppClient()).url("api/" + path + "/content" + query));
+  if (url.origin !== location.origin || window.top !== window) {
+    throw new Error("Open this app directly to download files.");
+  }
+  window.location.assign(url.href);
 }
 
 export async function waitExchange(id: string, onUpdate?: (job: any) => void) {

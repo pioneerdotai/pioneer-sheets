@@ -1,6 +1,6 @@
 import { connectApp, type AppClient } from "@pioneercompany/app-sdk/client";
 
-// Register before iframe load so the first Pioneer theme message is retained.
+// Register during startup so the first Pioneer theme message is retained.
 const connection: Promise<AppClient> | null =
   typeof window === "undefined" ? null : connectApp();
 
