@@ -1,6 +1,6 @@
 {
   "name": "Sheets",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "slug": "sheets",
   "license": "MIT",
   "shortDescription": "Create and edit spreadsheets.",
