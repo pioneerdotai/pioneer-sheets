@@ -52,7 +52,7 @@ process.on("message", async (message: any) => {
       await document.load(input.snapshot);
       baseline = {
         data: input.snapshot,
-        fingerprint: contentKey(input.snapshot),
+        fingerprint: input.fingerprint ?? contentKey(input.snapshot),
       };
       result = null;
     } else if (method === "export") {
@@ -164,11 +164,12 @@ process.on("message", async (message: any) => {
           await document.calculate();
         }
         const after = document.save();
-        if (input.mode === "read" && !equal(before, after))
-          throw new Error("READ_ONLY: content changed during read execution");
         if (document.axes.length) after.$axisEdits = document.axes;
         const changed = !equal(before, after);
-        const fingerprint = writing ? contentKey(after) : input.fingerprint;
+        if (!writing && changed)
+          throw new Error("READ_ONLY: content changed during read execution");
+        const fingerprint =
+          writing && changed ? contentKey(after) : input.fingerprint;
         const changes =
           changed && patchBase ? snapshotChanges(patchBase, after) : undefined;
         if (writing) baseline = undefined;

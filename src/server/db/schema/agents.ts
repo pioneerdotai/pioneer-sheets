@@ -15,6 +15,8 @@ export const agentRuntimes = pgTable("agent_runtimes", {
     .references(() => units.id, { onDelete: "cascade" }),
   identityId: text("identity_id").notNull(),
   data: text("data").notNull(),
+  // Unpublished Yjs changes relative to the journal sequence in data.
+  delta: bytea("delta"),
 });
 
 export const agentResources = pgTable(

@@ -20,6 +20,10 @@ const HEAP_FACTOR = 16;
 const MAX_WEIGHT = 128 * 1024 * 1024;
 const MAX_DOCUMENTS = 8;
 const IDLE_MS = 60_000;
+// Small edits can exceed 25% of a new spreadsheet. Bound replay by both
+// record count and bytes without writing a full copy every few edits.
+const MIN_CHECKPOINT_BYTES = 16 * 1024;
+const MAX_RECORDS = 256;
 
 export class DocumentJournal {
   private entries = new Map<string, ResidentDocument>();
@@ -32,6 +36,7 @@ export class DocumentJournal {
     const doc = new Y.Doc();
     try {
       Y.applyUpdate(doc, await decodeRecord(checkpoint));
+      if (checkpoint.sequence === sequence) return doc;
       const deltas = await this.storage.deltas(
         id,
         checkpoint.sequence,
@@ -49,6 +54,15 @@ export class DocumentJournal {
     } catch (error) {
       doc.destroy();
       throw error;
+    }
+  }
+
+  async snapshotAt(id: string, sequence: number) {
+    const doc = await this.read(id, sequence);
+    try {
+      return snapshot(doc);
+    } finally {
+      doc.destroy();
     }
   }
 
@@ -114,8 +128,9 @@ export class DocumentJournal {
   ) {
     const sequence = head.sequence + 1;
     const checkpoint =
-      sequence - head.checkpointSequence >= 256 ||
-      head.deltaBytes + delta.length >= head.checkpointSize * 0.25;
+      sequence - head.checkpointSequence >= MAX_RECORDS ||
+      head.deltaBytes + delta.length >=
+        Math.max(MIN_CHECKPOINT_BYTES, head.checkpointSize * 0.25);
     const bytes = checkpoint ? encode(entry.doc) : delta;
     const record = await encodeRecord(bytes, checkpoint);
     return {

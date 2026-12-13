@@ -11,10 +11,10 @@ import {
   base64,
   unbase64,
   snapshot,
-  writeSnapshot,
   validateSnapshot,
   type Snapshot,
 } from "../../shared/documents/model";
+import { writeDelta } from "./write-delta";
 import { sameContent } from "../../shared/documents/content";
 import { identityReference, type IdentityReference } from "../../shared/types";
 import type { OfficeService } from "./service";
@@ -111,43 +111,48 @@ async function commit(
         service.kind === "sheet" ? next.name : next.title,
       ).slice(0, 200);
       const now = Date.now();
-      // Store every accepted causal delta, including view/cache changes and
-      // updates waiting on dependencies. Only visible edits create revisions.
-      const prepared = await service.journal.prepare(row, entry, delta);
-      await service.storage.transaction(async (tx) => {
-        const updated = await tx
-          .update(units)
-          .set({
-            ...prepared.head,
-            ...(changed ? { title, revision, updatedAt: now } : {}),
-          })
-          .where(
-            and(
-              eq(units.id, id),
-              eq(units.sequence, row.sequence),
-              isNull(units.deletedAt),
-            ),
-          )
-          .returning({ id: units.id });
-        if (!updated.length)
-          throw new ServiceError(409, "Document sequence conflict");
-        await tx.insert(journal).values(prepared.record);
-        if (changed) {
-          await persisted(tx, next, who, id, revision);
-          await tx.insert(revisions).values({
-            documentId: id,
-            revision,
-            sequence: prepared.head.sequence,
-            actor: JSON.stringify(identityReference(who)),
-            message: (input.message ?? "Edit").slice(0, 200),
-            createdAt: now,
-          });
-        }
-        await tx
-          .insert(receipts)
-          .values({ documentId: id, id: input.requestId, revision });
-      });
-      service.journal.committed(entry, prepared.head, next);
+      const receipt = { documentId: id, id: input.requestId, revision };
+      // Only the canonical empty Yjs update lacks causal data. Changes to
+      // view state and updates waiting on dependencies still need replay.
+      if (!touched && delta.length === 2 && delta[0] === 0 && delta[1] === 0) {
+        await service.storage.write(() =>
+          service.storage.db.insert(receipts).values(receipt),
+        );
+      } else {
+        const prepared = await service.journal.prepare(row, entry, delta);
+        await service.storage.transaction(async (tx) => {
+          const updated = await tx
+            .update(units)
+            .set({
+              ...prepared.head,
+              ...(changed ? { title, revision, updatedAt: now } : {}),
+            })
+            .where(
+              and(
+                eq(units.id, id),
+                eq(units.sequence, row.sequence),
+                isNull(units.deletedAt),
+              ),
+            )
+            .returning({ id: units.id });
+          if (!updated.length)
+            throw new ServiceError(409, "Document sequence conflict");
+          await tx.insert(journal).values(prepared.record);
+          if (changed) {
+            await persisted(tx, next, who, id, revision);
+            await tx.insert(revisions).values({
+              documentId: id,
+              revision,
+              sequence: prepared.head.sequence,
+              actor: JSON.stringify(identityReference(who)),
+              message: (input.message ?? "Edit").slice(0, 200),
+              createdAt: now,
+            });
+          }
+          await tx.insert(receipts).values(receipt);
+        });
+        service.journal.committed(entry, prepared.head, next);
+      }
       service.broadcast(id, {
         type: "update",
         update: base64(delta),
@@ -205,7 +210,7 @@ export async function mutateDocument(
     if ("result" in checked) return checked;
     return service.journal.use(checked.row, async (entry) => ({
       revision: checked.row.revision,
-      // The journal replaces published snapshots. Only the candidate is mutable.
+      // Published snapshots are replaced, never mutated. Clone only the candidate.
       before: entry.data,
     }));
   });
@@ -220,21 +225,8 @@ export async function mutateDocument(
     id,
     who,
     { ...input, expectedRevision: prepared.revision },
-    async (entry) => {
-      const updates: Uint8Array[] = [];
-      const capture = (update: Uint8Array) => {
-        updates.push(update);
-      };
-      entry.doc.on("update", capture);
-      try {
-        writeSnapshot(entry.doc, prepared.before, after);
-      } finally {
-        entry.doc.off("update", capture);
-      }
-      // Capture only this transaction, rather than re-encoding the whole book
-      // or its historical deletion set to produce a server-side edit.
-      return updates.length ? Y.mergeUpdates(updates) : new Uint8Array([0, 0]);
-    },
+    async (entry) =>
+      writeDelta(entry.doc, prepared.before, after) ?? new Uint8Array([0, 0]),
     persisted,
   );
 }

@@ -3,36 +3,26 @@ import { getFileService } from "../files/service";
 import { and, eq, sql } from "drizzle-orm";
 import { agentRuntimes as runtimeRows } from "../db/schema/agents";
 import { randomUUID } from "node:crypto";
-import * as Y from "yjs";
+import {
+  legacyDelta,
+  resetBase,
+  runtimeSnapshot,
+  stage,
+} from "./runtime-model";
 import { ServiceError } from "../documents/error";
 import { OfficeService } from "../documents/service";
 import type { Identity, IdentityReference } from "../../shared/types";
 import {
-  fromUpdate,
-  snapshot,
-  writeSnapshot,
-  encode,
   base64,
-  unbase64,
   validateSnapshot,
   type Snapshot,
 } from "../../shared/documents/model";
 import { getAgentLibrary } from "./library";
-import { applySnapshotChanges } from "./snapshot-changes";
 import { RuntimePool, type WorkerCall } from "./pool";
 
 const allPools = new Set<RuntimePool>();
 
 const managers = new WeakMap<OfficeService, AgentManager>();
-
-function snapshotFromState(state: string): Snapshot {
-  const model = fromUpdate(unbase64(state));
-  try {
-    return snapshot(model);
-  } finally {
-    model.destroy();
-  }
-}
 
 export function getAgentManager(service: OfficeService) {
   let manager = managers.get(service);
@@ -56,29 +46,97 @@ export class AgentManager {
     id: string,
     who: IdentityReference,
     allowClosed = false,
+    includeDelta = false,
   ): Promise<RecordState> {
     const [row] = await this.service.storage.db
-      .select({ data: runtimeRows.data })
+      .select({
+        data: runtimeRows.data,
+        documentId: runtimeRows.documentId,
+        ...(includeDelta ? { delta: runtimeRows.delta } : {}),
+      })
       .from(runtimeRows)
       .where(and(eq(runtimeRows.id, id), eq(runtimeRows.identityId, who.id)))
       .limit(1);
     if (!row) throw new ServiceError(404, "Agent runtime not found");
-    const record = JSON.parse(row.data);
+    const record: RecordState = {
+      ...JSON.parse(row.data),
+      delta: row.delta ?? null,
+    };
+    if (
+      record.id !== id ||
+      record.documentId !== row.documentId ||
+      record.identityId !== who.id
+    )
+      throw new Error("Invalid runtime identity");
+    if (
+      includeDelta &&
+      !record.state &&
+      !record.delta &&
+      record.generation > record.committedGeneration
+    )
+      throw new Error("Missing staged document update");
     await this.service.require(record.documentId, who);
     if (record.closed && !allowClosed)
       throw new ServiceError(409, "RUNTIME_CLOSED");
     return record;
   }
+  private async load(
+    record: RecordState,
+    rpc: WorkerCall,
+    entry: { loaded?: string },
+    data?: Snapshot,
+  ) {
+    if (record.fingerprint && entry.loaded === record.fingerprint) return;
+    if (!data) {
+      if (
+        !record.state &&
+        !record.delta &&
+        record.generation > record.committedGeneration
+      ) {
+        const [row] = await this.service.storage.db
+          .select({ delta: runtimeRows.delta })
+          .from(runtimeRows)
+          .where(eq(runtimeRows.id, record.id));
+        if (!row?.delta) throw new Error("Missing staged document update");
+        record.delta = row.delta;
+      }
+      data = await runtimeSnapshot(this.service.journal, record);
+    }
+    record.fingerprint ??= contentKey(data);
+    await rpc("load", {
+      kind: this.service.kind,
+      snapshot: data,
+      fingerprint: record.fingerprint,
+    });
+    entry.loaded = record.fingerprint;
+  }
+
   private async save(
     record: RecordState,
     who: IdentityReference,
-    data?: Snapshot,
+    snapshotData?: Snapshot,
   ) {
     record.updatedAt = Date.now();
+    if (snapshotData) record.fingerprint = contentKey(snapshotData);
+    const { delta, ...metadata } = record;
+    const encoded = JSON.stringify(metadata);
+    if (!snapshotData) {
+      // Submission status and closing a session do not change its file pins.
+      await this.service.storage.write(() =>
+        this.service.storage.db
+          .update(runtimeRows)
+          .set({ data: encoded })
+          .where(
+            and(
+              eq(runtimeRows.id, record.id),
+              eq(runtimeRows.identityId, who.id),
+            ),
+          ),
+      );
+      return;
+    }
     const files = getFileService(this.service);
     await files.ready;
-    const snapshotData = data ?? snapshotFromState(record.state);
-    const encoded = JSON.stringify(record);
     await this.service.storage.transaction(async (tx) => {
       await files.pinInTransaction(
         tx,
@@ -95,44 +153,56 @@ export class AgentManager {
           documentId: record.documentId,
           identityId: record.identityId,
           data: encoded,
+          delta,
         })
         .onConflictDoUpdate({
           target: runtimeRows.id,
-          set: { data: sql`excluded.data` },
+          set: { data: sql`excluded.data`, delta: sql`excluded.delta` },
         });
     });
   }
   async open(documentId: string, who: Identity, resumeId?: string) {
+    if (resumeId)
+      return this.service.locked("agent:" + resumeId, () =>
+        this.openRuntime(documentId, who, resumeId),
+      );
+    return this.openRuntime(documentId, who);
+  }
+  private async openRuntime(
+    documentId: string,
+    who: Identity,
+    resumeId?: string,
+  ) {
     let record: RecordState;
-    let data: Snapshot;
+    let data: Snapshot | undefined;
     if (resumeId) {
       await this.documentInfo(documentId, who);
       record = await this.read(resumeId, who, true);
       if (record.documentId !== documentId)
         throw new ServiceError(400, "Runtime target mismatch");
       record.closed = false;
-      data = snapshotFromState(record.state);
     } else {
-      const current = await this.service.get(documentId, who);
-      data = current.snapshot;
+      const current = await this.service.published(documentId, who);
+      data = current.data;
       record = {
         id: randomUUID(),
         documentId,
         identityId: who.id,
-        baseRevision: current.revision,
-        baseState: current.update,
-        state: current.update,
+        baseRevision: current.baseRevision,
+        baseSequence: current.baseSequence,
+        delta: null,
+        fingerprint: "",
         generation: 0,
         committedGeneration: 0,
         closed: false,
         updatedAt: Date.now(),
       };
     }
-    await this.save(record, who, data);
-    await this.pool.lease(record.id, async (rpc, entry) => {
-      await rpc("load", { kind: this.service.kind, snapshot: data });
-      entry.loaded = contentKey(data);
-    });
+    if (data) await this.save(record, who, data);
+    await this.pool.lease(record.id, (rpc, entry) =>
+      this.load(record, rpc, entry, data),
+    );
+    if (resumeId) await this.save(record, who);
     this.service.presence(record.documentId, who, "runtime:" + record.id);
     return this.describe(record, who);
   }
@@ -181,7 +251,7 @@ export class AgentManager {
     if (!["read", "write"].includes(input.mode))
       throw new ServiceError(400, "Invalid execution mode");
     return this.service.locked("agent:" + id, async () => {
-      const record = await this.read(id, who);
+      const record = await this.read(id, who, false, input.mode === "write");
       const current = await this.documentInfo(record.documentId, who);
       if (input.mode === "write" && record.conflict)
         throw new ServiceError(
@@ -198,79 +268,60 @@ export class AgentManager {
         );
       if (input.mode === "write" && current.role === "viewer")
         throw new ServiceError(403, "RUNTIME_READ_ONLY");
-      const model = fromUpdate(unbase64(record.state));
-      const before = snapshot(model);
-      try {
-        const result = await this.pool.lease(id, async (rpc, entry) => {
-          const fingerprint = contentKey(before);
-          if (entry.loaded !== fingerprint) {
-            await rpc("load", { kind: this.service.kind, snapshot: before });
-            entry.loaded = fingerprint;
-          }
-          const resources: Record<string, any> = {};
-          let size = 0;
-          for (const resourceId of new Set(input.resourceIds ?? [])) {
-            let r: { data: Buffer; mimeType: string };
+      const result = await this.pool.lease(id, async (rpc, entry) => {
+        await this.load(record, rpc, entry);
+        const resources: Record<string, any> = {};
+        let size = 0;
+        for (const resourceId of new Set(input.resourceIds ?? [])) {
+          let r: { data: Buffer; mimeType: string };
+          try {
+            r = await getAgentLibrary(this.service).export(who, resourceId);
+          } catch (error) {
+            if (!(error instanceof ServiceError) || error.status !== 404)
+              throw error;
             try {
-              r = await getAgentLibrary(this.service).export(who, resourceId);
-            } catch (error) {
-              if (!(error instanceof ServiceError) || error.status !== 404)
+              const file = await getFileService(this.service).read(
+                resourceId,
+                who,
+              );
+              r = { data: file.data, mimeType: file.mime };
+            } catch (fileError) {
+              if (fileError instanceof ServiceError && fileError.status === 404)
                 throw error;
-              try {
-                const file = await getFileService(this.service).read(
-                  resourceId,
-                  who,
-                );
-                r = { data: file.data, mimeType: file.mime };
-              } catch (fileError) {
-                if (
-                  fileError instanceof ServiceError &&
-                  fileError.status === 404
-                )
-                  throw error;
-                throw fileError;
-              }
+              throw fileError;
             }
-            size += r.data.length;
-            if (size > 20_000_000)
-              throw new ServiceError(413, "BOUND_RESOURCES_TOO_LARGE");
-            resources[resourceId] = {
-              mimeType: r.mimeType,
-              base64: r.data.toString("base64"),
-            };
           }
-          const executed = await rpc("execute", {
-            ...input,
-            resources,
-            fingerprint,
-          });
-          entry.loaded = executed.fingerprint;
-          return executed;
-        });
-        if (input.mode === "write" && result.changed) {
-          const after = result.changes
-            ? applySnapshotChanges(before, result.changes)
-            : result.snapshot;
-          validateSnapshot(after, this.service.kind);
-          if (after.id !== record.documentId)
-            throw new ServiceError(400, "Cannot change runtime target");
-          writeSnapshot(model, before, after);
-          const next = base64(encode(model));
-          if (next !== record.state) {
-            record.state = next;
-            record.generation++;
-            await this.save(record, who, snapshot(model));
-          }
+          size += r.data.length;
+          if (size > 20_000_000)
+            throw new ServiceError(413, "BOUND_RESOURCES_TOO_LARGE");
+          resources[resourceId] = {
+            mimeType: r.mimeType,
+            base64: r.data.toString("base64"),
+          };
         }
-        return {
-          value: result.value,
-          mutations: result.mutations,
-          committed: false,
-          state: await this.describe(record, who),
-        };
-      } finally {
-        model.destroy();
+        const executed = await rpc("execute", {
+          ...input,
+          resources,
+          fingerprint: record.fingerprint,
+        });
+        entry.loaded = executed.fingerprint;
+        return executed;
+      });
+      if (input.mode === "write" && result.changed) {
+        const data = await stage(
+          this.service.journal,
+          record,
+          this.service.kind,
+          result,
+        );
+        if (data) await this.save(record, who, data);
       }
+      return {
+        value: result.value,
+        mutations: result.mutations,
+        committed: false,
+        state: await this.describe(record, who),
+      };
     });
   }
   private withRuntime<T>(
@@ -280,20 +331,10 @@ export class AgentManager {
   ): Promise<T> {
     return this.service.locked("agent:" + id, async () => {
       const record = await this.read(id, who);
-      const model = fromUpdate(unbase64(record.state));
-      try {
-        const data = snapshot(model);
-        return await this.pool.lease(id, async (rpc, entry) => {
-          const fingerprint = contentKey(data);
-          if (entry.loaded !== fingerprint) {
-            await rpc("load", { kind: this.service.kind, snapshot: data });
-            entry.loaded = fingerprint;
-          }
-          return read(record, rpc);
-        });
-      } finally {
-        model.destroy();
-      }
+      return this.pool.lease(id, async (rpc, entry) => {
+        await this.load(record, rpc, entry);
+        return read(record, rpc);
+      });
     });
   }
   async capabilities(id: string, who: IdentityReference) {
@@ -311,48 +352,61 @@ export class AgentManager {
   }
   async pull(id: string, who: IdentityReference) {
     return this.service.locked("agent:" + id, async () => {
-      const record = await this.read(id, who);
+      const record = await this.read(id, who, false, true);
       if (["unknown", "submitting"].includes(record.submission?.status ?? ""))
         throw new ServiceError(
           409,
           "COMMIT_OUTCOME_UNCERTAIN: retry commit before pull",
         );
-      const current = await this.service.sync(record.documentId, who);
-      const model = fromUpdate(unbase64(record.state));
+      const current = await this.service.published(record.documentId, who);
+      // Replay the same private delta on the newer base. Keep the previous
+      // base intact if the merged document is invalid.
+      let data: Snapshot;
+      let delta = record.delta;
       try {
-        Y.applyUpdate(model, unbase64(current.update));
-        try {
-          validateSnapshot(snapshot(model), this.service.kind);
-        } catch (error) {
-          record.conflict = {
-            message: error instanceof Error ? error.message : String(error),
-            remoteRevision: current.revision,
-          };
-          await this.save(record, who);
-          return {
-            status: "conflict",
-            conflict: record.conflict,
-            state: await this.describe(record, who),
-          };
+        if (record.state) {
+          delta = await legacyDelta(
+            this.service.journal,
+            record,
+            current.baseSequence,
+          );
+          if (!delta && record.generation > record.committedGeneration)
+            delta = Buffer.from([0, 0]);
         }
-        record.conflict = undefined;
-        record.state = base64(encode(model));
-        record.baseState = current.update;
-        record.baseRevision = current.revision;
+        data = delta
+          ? await runtimeSnapshot(this.service.journal, {
+              ...record,
+              state: undefined,
+              baseSequence: current.baseSequence,
+              delta,
+            })
+          : current.data;
+        validateSnapshot(data, this.service.kind);
+      } catch (error) {
+        record.conflict = {
+          message: error instanceof Error ? error.message : String(error),
+          remoteRevision: current.baseRevision,
+        };
         await this.save(record, who);
-        this.pool.forgetState(id);
         return {
-          status: "synchronized",
+          status: "conflict",
+          conflict: record.conflict,
           state: await this.describe(record, who),
         };
-      } finally {
-        model.destroy();
       }
+      record.conflict = undefined;
+      resetBase(record, current, delta);
+      await this.save(record, who, data);
+      this.pool.forgetState(id);
+      return {
+        status: "synchronized",
+        state: await this.describe(record, who),
+      };
     });
   }
   async commit(id: string, who: IdentityReference) {
     return this.service.locked("agent:" + id, async () => {
-      const record = await this.read(id, who);
+      const record = await this.read(id, who, false, true);
       if (record.conflict)
         return {
           status: "conflict",
@@ -370,20 +424,24 @@ export class AgentManager {
       const requestId = "runtime:" + id + ":" + record.generation;
       // The receipt is checked by service.update before revision comparison, so
       // a lost response after a commit is safely recoverable using this same ID.
-      const update = base64(
-        Y.diffUpdate(
-          unbase64(record.state),
-          Y.encodeStateVectorFromUpdate(unbase64(record.baseState)),
-        ),
-      );
+      const delta = record.state
+        ? ((await legacyDelta(
+            this.service.journal,
+            record,
+            (await this.service.published(record.documentId, who)).baseSequence,
+          )) ?? Buffer.from([0, 0]))
+        : record.delta;
+      if (!delta) throw new Error("Missing staged document update");
+      const update = base64(delta);
       record.submission = {
         requestId,
         generation: record.generation,
         status: "submitting",
       };
       await this.save(record, who);
+      let receipt;
       try {
-        await this.service.update(record.documentId, who, {
+        receipt = await this.service.update(record.documentId, who, {
           update,
           requestId,
           expectedRevision: record.baseRevision,
@@ -412,18 +470,16 @@ export class AgentManager {
           state: await this.describe(record, who),
         };
       }
-      const confirmed = await this.service.sync(record.documentId, who);
-      record.baseRevision = confirmed.revision;
-      record.baseState = confirmed.update;
-      record.state = confirmed.update;
+      const confirmed = await this.service.published(record.documentId, who);
+      resetBase(record, confirmed);
       record.committedGeneration = record.generation;
       record.submission = {
         requestId,
         generation: record.generation,
         status: "confirmed",
-        revision: confirmed.revision,
+        revision: receipt.revision,
       };
-      await this.save(record, who);
+      await this.save(record, who, confirmed.data);
       return { status: "confirmed", state: await this.describe(record, who) };
     });
   }
@@ -458,14 +514,12 @@ export class AgentManager {
           409,
           "COMMIT_OUTCOME_UNCERTAIN: retry commit before discard",
         );
-      const current = await this.service.sync(record.documentId, who);
+      const current = await this.service.published(record.documentId, who);
       record.submission = undefined;
       record.conflict = undefined;
-      record.state = current.update;
-      record.baseState = current.update;
-      record.baseRevision = current.revision;
+      resetBase(record, current);
       record.committedGeneration = record.generation;
-      await this.save(record, who);
+      await this.save(record, who, current.data);
       this.pool.invalidate(id);
       return this.describe(record, who);
     });

@@ -253,7 +253,7 @@ export function setExchangeMetadata(snapshot: Snapshot, metadata: any) {
 }
 
 export function fingerprint(snapshot: Snapshot) {
-  const data = structuredClone(snapshot);
+  const data = { ...snapshot };
   delete data.id;
   delete data.appVersion;
   delete data.locale;

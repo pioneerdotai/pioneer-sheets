@@ -5,8 +5,14 @@ export interface RecordState {
   documentId: string;
   identityId: string;
   baseRevision: number;
-  baseState: string;
-  state: string;
+  // View-only and out-of-order updates can advance sequence without a revision.
+  baseSequence?: number;
+  // Only retained if a pre-delta runtime cannot be matched to the journal.
+  baseState?: string;
+  state?: string;
+  writerId?: number;
+  delta: Buffer | null;
+  fingerprint: string;
   generation: number;
   committedGeneration: number;
   closed: boolean;

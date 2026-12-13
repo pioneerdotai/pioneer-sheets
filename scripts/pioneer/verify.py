@@ -70,6 +70,7 @@ for name in (
     ".agent/exchange-worker.mjs",
     "public/agent-api.json",
     "drizzle/0000_initial.sql",
+    "drizzle/0001_agent_runtime_delta.sql",
     "drizzle/meta/_journal.json",
     "postgres-template/PG_VERSION",
     "postgres-template/global/pg_control",

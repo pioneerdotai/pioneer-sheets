@@ -110,7 +110,8 @@ export class HeadlessDocument {
   async load(data: Snapshot, calculate = true) {
     this.mode = "internal";
     if (this.unit) this.api.disposeUnit(this.unit.getId());
-    data = retargetUnit(data, data.id, this.kind);
+    // A sheet already targets its own workbook. Only Docs needs to rebind drawings.
+    if (this.kind === "doc") data = retargetUnit(data, data.id, this.kind);
     this.loaded = data;
     this.unit =
       this.kind === "sheet"

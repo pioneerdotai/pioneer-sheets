@@ -1,3 +1,5 @@
+import { exchangeJobs } from "../src/server/db/schema/exchange";
+import { eq } from "drizzle-orm";
 import { actor } from "./identity";
 import { test, expect, afterEach } from "bun:test";
 import {
@@ -263,6 +265,12 @@ test("durable import, explicit revision export, idempotency, private jobs and re
     documentId: doc.id,
     revision: 0,
   });
+  const [stored] = await e.store.db
+    .select()
+    .from(exchangeJobs)
+    .where(eq(exchangeJobs.id, exported.id));
+  expect(JSON.parse(stored.payload).sequence).toBe(0);
+  expect(JSON.parse(stored.payload).snapshot).toBeUndefined();
   const output = await done(e.exchange, exported.id, e.who);
   expect(output.error).toBeNull();
   const bytes = await e.files.read(output.result.file.id, e.who);
@@ -511,3 +519,60 @@ test("source-only Office features require explicit consent for edited export", a
     ),
   ).toBe(true);
 }, 15000);
+
+test("queued exports use the selected sequence after changes and still accept old snapshot jobs", async () => {
+  const e = await setup();
+  const { id } = await e.service.create(e.who);
+  // Keep both jobs queued so that the document can change before execution.
+  e.exchange.shutdown();
+  const enqueue = () =>
+    e.exchange.create(e.who, {
+      operation: "export",
+      format: "json",
+      documentId: id,
+    });
+  const legacy = await enqueue();
+  const [row] = await e.store.db
+    .select()
+    .from(exchangeJobs)
+    .where(eq(exchangeJobs.id, legacy.id));
+  const { target, actor, kind, options } = JSON.parse(row.payload);
+  const snapshot = (await e.service.get(id, e.who)).snapshot;
+  await e.store.db
+    .update(exchangeJobs)
+    .set({
+      payload: JSON.stringify({ target, actor, kind, options, snapshot }),
+    })
+    .where(eq(exchangeJobs.id, legacy.id));
+  await e.service.mutate(
+    id,
+    e.who,
+    (s) => {
+      s.sheets.s.scrollTop = 80;
+    },
+    "View only",
+  );
+  const queued = await enqueue();
+  expect(queued.target.revision).toBe(0);
+  await e.service.mutate(
+    id,
+    e.who,
+    (s) => {
+      s.sheets.s.scrollTop = 200;
+      s.name = "Later";
+    },
+    "Change",
+  );
+  const resumed = new ExchangeService(e.service);
+  clean.push(() => resumed.shutdown());
+  const exported = async (jobId: string) => {
+    const result = await done(resumed, jobId, e.who);
+    expect(result.error).toBeNull();
+    const file = await e.files.read(result.result.file.id, e.who);
+    return JSON.parse(file.data.toString()).snapshot;
+  };
+  expect(await exported(legacy.id)).toEqual(snapshot);
+  const actual = await exported(queued.id);
+  expect(actual.name).toBe(snapshot.name);
+  expect(actual.sheets.s.scrollTop).toBe(80);
+});

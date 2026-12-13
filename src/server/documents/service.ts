@@ -16,7 +16,6 @@ import {
 import { units, drafts } from "../db/schema/documents";
 import {
   createModel,
-  snapshot,
   validateSnapshot,
   equal,
   type Kind,
@@ -156,12 +155,34 @@ export class OfficeService {
     await this.require(id, who);
     const row = await this.storage.version(id, revision);
     if (!row) throw new ServiceError(404, "Revision not found");
-    const doc = await this.journal.read(id, row.sequence);
-    try {
-      return snapshot(doc);
-    } finally {
-      doc.destroy();
-    }
+    return this.journal.snapshotAt(id, row.sequence);
+  }
+
+  // Internal consumers may read the published snapshot without cloning it or
+  // serializing the Yjs model. The journal replaces this object on each edit.
+  published(id: string, who: IdentityReference, revision?: number) {
+    return this.locked(id, async () => {
+      await this.require(id, who);
+      const head = await this.storage.get(id);
+      if (!head || head.deletedAt)
+        throw new ServiceError(410, "Document is in trash");
+      const version =
+        revision === undefined
+          ? head
+          : await this.storage.version(id, revision);
+      if (!version) throw new ServiceError(404, "Revision not found");
+      const data =
+        version.sequence === head.sequence
+          ? await this.journal.use(head, async (entry) => entry.data)
+          : await this.journal.snapshotAt(id, version.sequence);
+      return {
+        baseRevision: version.revision,
+        baseSequence: version.sequence,
+        createdAt: head.createdAt,
+        title: head.title,
+        data,
+      };
+    });
   }
 
   async create(

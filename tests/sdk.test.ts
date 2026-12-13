@@ -291,13 +291,31 @@ test("restoring history creates a new revision and retains later history", async
   const retainedText = "Original history payload ".repeat(1000);
   data.sheets.main.cellData[9] = { 0: { v: retainedText } };
   const d = await service.create(owner.identity, undefined, data);
-  // Cross the 256-record checkpoint boundary using tiny accepted deltas. They
-  // must retain durability without manufacturing 257 visible versions.
-  for (let i = 0; i < 257; i++)
+  // Same title, different Yjs items. The 256-record cap must still
+  // checkpoint these edits even though they don't add visible revisions.
+  const local = fromUpdate(Buffer.from(d.update, "base64"));
+  let latest = "";
+  local.on("update", (bytes: Uint8Array) => {
+    latest = base64(bytes);
+  });
+  for (let i = 0; i < 257; i++) {
+    local.getMap("unit").set("name", d.title);
     await service.update(d.id, owner.identity, {
-      update: base64(new Uint8Array([0, 0])),
-      requestId: `history-noop-${i}`,
+      update: latest,
+      requestId: `history-causal-${i}`,
     });
+  }
+  local.destroy();
+  expect(await service.storage.get(d.id)).toMatchObject({
+    sequence: 257,
+    checkpointSequence: 256,
+  });
+  const deltas = service.storage.deltas.bind(service.storage);
+  service.storage.deltas = async () => {
+    throw new Error("Unexpected delta lookup at checkpoint");
+  };
+  (await service.journal.read(d.id, 256)).destroy();
+  service.storage.deltas = deltas;
   service = await reopen(service, dir);
   expect(
     (await service.get(d.id, owner.identity)).snapshot.sheets.main
@@ -979,4 +997,80 @@ test("an asynchronous mutation permits other edits and rejects its stale result"
   const current = await service.get(created.id, owner.identity);
   expect(current.title).toBe("Concurrent edit");
   expect(current.revision).toBe(1);
+});
+
+test("empty updates only create receipts but out-of-order changes survive restart", async () => {
+  const e = await setup();
+  let service = e.service;
+  const who = e.owner.identity;
+  const d = await service.create(who);
+  const empty = { requestId: "empty", update: base64(new Uint8Array([0, 0])) };
+  expect(await service.update(d.id, who, empty)).toEqual({
+    revision: 0,
+    duplicate: false,
+  });
+  await service.mutate(d.id, who, () => {}, "No change", "empty-mutate");
+  expect((await service.storage.get(d.id))!.sequence).toBe(0);
+  const local = fromUpdate(Buffer.from(d.update, "base64"));
+  const updates: string[] = [];
+  local.on("update", (bytes: Uint8Array) => updates.push(base64(bytes)));
+  local.getMap("unit").set("name", "Dependency");
+  local.getMap("unit").set("name", "Final");
+  local.destroy();
+  expect(
+    (
+      await service.update(d.id, who, {
+        requestId: "later",
+        update: updates[1],
+      })
+    ).revision,
+  ).toBe(0);
+  expect((await service.storage.get(d.id))!.sequence).toBe(1);
+  service = await reopen(service, e.dir);
+  await service.update(d.id, who, { requestId: "earlier", update: updates[0] });
+  expect((await service.get(d.id, who)).title).toBe("Final");
+  expect(await service.update(d.id, who, empty)).toEqual({
+    revision: 0,
+    duplicate: true,
+  });
+  expect(
+    await service.mutate(
+      d.id,
+      who,
+      () => {
+        throw new Error("duplicated callback");
+      },
+      "No change",
+      "empty-mutate",
+    ),
+  ).toEqual({ revision: 0, duplicate: true });
+  expect((await service.storage.get(d.id))!.sequence).toBe(2);
+});
+
+test("small sheets checkpoint at 16 KiB while larger sheets keep the 25 percent threshold", async () => {
+  const { service, owner } = await setup();
+  for (const size of [0, 100000]) {
+    const data = sheet();
+    data.sheets.main.cellData[0][0].v = "x".repeat(size);
+    const { id } = await service.create(owner.identity, undefined, data);
+    const initial = (await service.storage.get(id))!;
+    const threshold = Math.max(16 * 1024, initial.checkpointSize / 4);
+    const edit = (n: number) =>
+      service.mutate(
+        id,
+        owner.identity,
+        (s) => {
+          s.sheets.main.cellData[0][1].v = "v".repeat(n);
+        },
+        "text",
+      );
+    await edit(Math.floor(threshold) - 1000);
+    expect((await service.storage.get(id))!.checkpointSequence).toBe(0);
+    await edit(2000);
+    expect((await service.storage.get(id))!.checkpointSequence).toBe(2);
+    expect(
+      (await service.version(id, 1, owner.identity)).sheets.main.cellData[0][1]
+        .v.length,
+    ).toBe(Math.floor(threshold) - 1000);
+  }
 });

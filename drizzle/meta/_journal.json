@@ -8,6 +8,13 @@
       "when": 1795019234673,
       "tag": "0000_initial",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797169272632,
+      "tag": "0001_agent_runtime_delta",
+      "breakpoints": true
     }
   ]
 }

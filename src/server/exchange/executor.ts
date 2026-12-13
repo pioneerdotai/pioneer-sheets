@@ -161,8 +161,18 @@ export async function runJob(context: ExecutionContext, job: Job) {
         };
       };
     } else {
-      const data: Snapshot = payload.snapshot;
-      if (payload.target.documentId)
+      // Existing jobs and private runtime exports carry their own snapshot.
+      let data: Snapshot = payload.snapshot;
+      if (payload.sequence !== undefined) {
+        const id = payload.target.documentId;
+        data = await context.service.locked(id, async () => {
+          await context.service.require(id, who);
+          const head = await context.service.storage.get(id);
+          if (!head || head.createdAt !== payload.createdAt)
+            throw new Error("EXPORT_SOURCE_UNAVAILABLE");
+          return context.service.journal.snapshotAt(id, payload.sequence);
+        });
+      } else if (payload.target.documentId)
         await context.service.require(payload.target.documentId, who);
       else
         await getAgentManager(context.service).state(

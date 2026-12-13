@@ -1,3 +1,5 @@
+import { setImmediate as yieldToIO } from "node:timers/promises";
+import { migrateRuntimes } from "../agent/runtime-migration";
 import { units, revisions, journal } from "./schema/documents";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import { getTableColumns, isNull, isNotNull } from "drizzle-orm";
@@ -51,7 +53,11 @@ export class Storage {
   path: string;
   private writer: Promise<unknown> = Promise.resolve();
   async write<T>(operation: () => PromiseLike<T>): Promise<T> {
-    const pending = this.writer.catch(() => {}).then(() => operation());
+    const pending = this.writer.catch(() => {}).then(async () => {
+      // Yield between WASM writes so a busy queue cannot starve sockets and timers.
+      await yieldToIO();
+      return operation();
+    });
     this.writer = pending;
     return pending;
   }
@@ -78,6 +84,7 @@ export class Storage {
   }
   async init() {
     await migrate(this.db, { migrationsFolder: resolve("drizzle") });
+    await migrateRuntimes(this);
   }
   async list(trash = false) {
     return this.db

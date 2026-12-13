@@ -1,3 +1,7 @@
+import { agentRuntimes } from "../src/server/db/schema/agents";
+import { getFileService } from "../src/server/files/service";
+import { fileRefs } from "../src/server/db/schema/files";
+import { eq } from "drizzle-orm";
 import { actor } from "./identity";
 import { test, expect, afterEach, beforeAll } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -72,7 +76,9 @@ async function setup(kind: "sheet" | "doc" = "sheet") {
           documentStyle: {},
         };
   const service = new OfficeService(store, kind, seed);
-  clean.push(() => service.close());
+  clean.push(async () => {
+    if (!service.storage.client.closed) await service.close();
+  });
   await service.init();
   const user = actor("Owner");
   const other = actor("Other");
@@ -227,7 +233,7 @@ test("execution has no Node globals, no host constructor escape, and runtime ide
   ).rejects.toThrow();
 });
 
-test("closing and reconstructing the manager preserves uncommitted state in SQLite", async () => {
+test("closing and reconstructing the manager preserves uncommitted state in PGlite", async () => {
   const e = await setup("doc");
   const r = await e.manager.open(e.doc.id, e.user.identity);
   await e.manager.execute(r.runtimeId, e.user.identity, {
@@ -395,4 +401,191 @@ test("an invalid concurrent structural merge reports a persistent conflict and p
   expect((await e.manager.state(r.runtimeId, e.user.identity)).phase).toBe(
     "active",
   );
+});
+
+test("a large workbook retains only a compact private delta across edits, reads and restart", async () => {
+  const e = await setup();
+  const who = e.user.identity;
+  const id = e.doc.id;
+  await e.service.mutate(
+    id,
+    who,
+    (data) => {
+      const sheet = data.sheets.main;
+      sheet.rowCount = 100;
+      sheet.cellData = Object.fromEntries(
+        Array.from({ length: 100 }, (_, i) => [
+          i,
+          Object.fromEntries(
+            Array.from({ length: 10 }, (_, j) => [j, { t: 2, v: i * 10 + j }]),
+          ),
+        ]),
+      );
+    },
+    "1000 cells",
+  );
+  const { runtimeId: r } = await e.manager.open(id, who);
+  const row = async (store: Storage) =>
+    (await store.db.select().from(agentRuntimes))[0];
+  const initial = await row(e.store);
+  expect(initial.delta).toBeNull();
+  expect(initial.data.length).toBeLessThan(1024);
+  expect(JSON.parse(initial.data)).toMatchObject({
+    baseSequence: 1,
+    baseRevision: 1,
+  });
+  expect(initial.data).not.toContain("baseState");
+  const write = (value: string) =>
+    e.manager.execute(r, who, {
+      mode: "write",
+      code:
+        'workbook.getActiveSheet().getRange("B4").setValue(' +
+        JSON.stringify(value) +
+        ");",
+    });
+  await write("edited");
+  expect((await row(e.store)).delta!.length).toBeLessThan(4096);
+  for (let i = 0; i < 5; i++) await write("temporary-" + i + "-".repeat(20000));
+  await write("final");
+  const staged = await row(e.store);
+  expect(staged.delta!.length).toBeLessThan(4096);
+  expect(staged.delta!.includes("temporary-")).toBe(false);
+  expect(staged.data.length).toBeLessThan(1024);
+  // Warm reads and metadata saves must not reconstruct or repin the workbook.
+  const journal = e.service.journal;
+  const read = journal.read;
+  journal.read = async () => {
+    throw new Error("Unexpected journal read");
+  };
+  const files = getFileService(e.service);
+  const pin = files.pinInTransaction;
+  files.pinInTransaction = async () => {
+    throw new Error("Unexpected file pin");
+  };
+  expect(
+    (
+      await e.manager.execute(r, who, {
+        mode: "read",
+        code: 'return workbook.getActiveSheet().getRange("B4").getValue();',
+      })
+    ).value,
+  ).toBe("final");
+  await e.manager.capabilities(r, who);
+  await e.manager.inspect(r, who, { kind: "range", range: "B4" });
+  await e.manager.export(r, who);
+  await e.manager.close(r, who);
+  expect((await row(e.store)).delta).toEqual(staged.delta);
+  journal.read = read;
+  files.pinInTransaction = pin;
+  await e.service.meta(id, e.other.identity, "rename", "Human title");
+  e.manager.shutdown();
+  await e.service.close();
+  const service = new OfficeService(
+    new Storage(e.store.path),
+    "sheet",
+    () => ({}),
+  );
+  clean.push(() => service.close());
+  await service.init();
+  const next = new AgentManager(service);
+  clean.push(() => next.shutdown());
+  expect((await next.open(id, who, r)).pending).toBe(true);
+  const restored = (await next.export(r, who)).snapshot;
+  expect(restored.name).toBe(e.doc.title);
+  expect(restored.sheets.main.cellData[3][1].v).toBe("final");
+  expect((await next.commit(r, who)).status).toBe("pull-required");
+  await next.pull(r, who);
+  expect((await next.commit(r, who)).status).toBe("confirmed");
+  expect((await row(service.storage)).delta).toBeNull();
+  expect((await service.get(id, who)).title).toBe("Human title");
+  expect(
+    (await service.get(id, who)).snapshot.sheets.main.cellData[3][1].v,
+  ).toBe("final");
+  await next.execute(r, who, {
+    mode: "write",
+    code: 'workbook.getActiveSheet().getRange("B4").setValue("throw away")',
+  });
+  await next.discard(r, who);
+  expect((await row(service.storage)).delta).toBeNull();
+  expect(
+    (await next.export(r, who)).snapshot.sheets.main.cellData[3][1].v,
+  ).toBe("final");
+});
+
+test("staged axes, styles, images, formulas and file pins survive concurrent edits and a lost commit reply", async () => {
+  const e = await setup();
+  const who = e.user.identity;
+  const id = e.doc.id;
+  const files = getFileService(e.service);
+  await files.ready;
+  const png =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aAz8AAAAASUVORK5CYII=";
+  const file = await files.put(who, {
+    name: "photo.png",
+    mime: "image/png",
+    data: Buffer.from(png, "base64"),
+  });
+  await files.attach(id, who, { fileId: file.id });
+  const { runtimeId: r } = await e.manager.open(id, who);
+  await e.manager.execute(r, who, {
+    mode: "write",
+    code: `
+    const s=workbook.getActiveSheet();
+    s.insertRowsBefore(0,1);
+    s.insertColumnsBefore(0,1);
+    s.getRange("A1:B1").setValues([[12,"=A1*2"]]);
+    s.getRange("A1").setFontWeight("bold");
+  `,
+  });
+  await e.manager.execute(r, who, {
+    mode: "write",
+    code: `
+    const s=workbook.getActiveSheet();
+    const builder=s.newOverGridImage().setSource("data:image/png;base64,${png}",univerAPI.Enum.ImageSourceType.BASE64)
+      .setRow(3).setColumn(2).setWidth(30).setHeight(30);
+    s.insertImages([await builder.buildAsync()]);
+  `,
+  });
+  const pins = () =>
+    e.store.db.select().from(fileRefs).where(eq(fileRefs.scopeId, r));
+  const originalPins = await pins();
+  expect(originalPins[0].fileId).toBe(file.id);
+  await e.manager.close(r, who);
+  await e.manager.open(id, who, r);
+  expect(await pins()).toEqual(originalPins);
+  await e.service.mutate(
+    id,
+    e.other.identity,
+    (s) => {
+      s.sheets.main.cellData[0][0].v = "Human";
+    },
+    "Human edit",
+  );
+  expect((await e.manager.commit(r, who)).status).toBe("pull-required");
+  expect(await pins()).toEqual(originalPins);
+  expect((await e.manager.pull(r, who)).status).toBe("synchronized");
+  const update = e.service.update.bind(e.service);
+  e.service.update = async (...args) => {
+    await update(...args);
+    throw new Error("Lost reply");
+  };
+  expect((await e.manager.commit(r, who)).status).toBe("unknown");
+  const sequence = (await e.store.get(id))!.sequence;
+  await e.manager.close(r, who);
+  e.service.update = update;
+  await e.manager.open(id, who, r);
+  expect((await e.manager.commit(r, who)).status).toBe("confirmed");
+  expect((await e.store.get(id))!.sequence).toBe(sequence);
+  expect((await e.store.db.select().from(agentRuntimes))[0].delta).toBeNull();
+  e.service.journal.discard(id);
+  const saved = (await e.service.get(id, who)).snapshot;
+  const cells = saved.sheets.main.cellData;
+  expect(cells[1][1].v).toBe("Human");
+  expect(cells[0][1].f).toBe("=A1*2");
+  expect(saved.styles[cells[0][0].s].bl).toBe(1);
+  expect(
+    saved.resources.find((item: any) => item.name === "SHEET_DRAWING_PLUGIN")
+      .data,
+  ).toContain(png);
+  expect((await pins())[0].fileId).toBe(file.id);
 });

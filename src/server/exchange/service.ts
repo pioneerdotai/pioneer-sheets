@@ -129,18 +129,25 @@ export class ExchangeService {
             );
             payload.snapshot = exported.snapshot;
             payload.target = { ...exported.state, runtimeId: input.runtimeId };
+            refs.push(...collectFileReferences(exported.snapshot));
           } else {
-            const doc = await this.service.get(input.documentId!, who);
-            let data = doc.snapshot,
-              revision = doc.revision;
-            if (input.revision !== undefined) {
-              data = await this.service.version(doc.id, input.revision, who);
-              revision = input.revision;
-            }
-            payload.snapshot = data;
-            payload.target = { documentId: doc.id, revision, title: doc.title };
+            // A published export already has an immutable copy in the journal.
+            // A runtime export above must keep its private input even after discard.
+            const documentId = input.documentId!;
+            const source = await this.service.published(
+              documentId,
+              who,
+              input.revision,
+            );
+            payload.target = {
+              documentId,
+              revision: source.baseRevision,
+              title: source.title,
+            };
+            payload.sequence = source.baseSequence;
+            payload.createdAt = source.createdAt;
+            refs.push(...collectFileReferences(source.data));
           }
-          refs.push(...collectFileReferences(payload.snapshot));
         }
         const id = randomUUID(),
           now = Date.now(),
@@ -269,7 +276,7 @@ export class ExchangeService {
     if (this.stopped) throw new Error("EXCHANGE_STOPPED");
     const row = (
       await this.service.storage.db
-        .select()
+        .select({ cancelled: exchangeJobs.cancelled })
         .from(exchangeJobs)
         .where(eq(exchangeJobs.id, id))
     )[0];
